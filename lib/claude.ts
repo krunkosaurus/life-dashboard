@@ -41,7 +41,7 @@ const AUTH_RECOVERY_TTL_MS = 15_000;
 const RATELIMIT_TTL_MS = 15 * 60_000;
 const MAX_RATELIMIT_TTL_MS = 4 * 60 * 60_000;
 const MAX_STALE_MS = 7 * 24 * 60 * 60 * 1000;
-type LastGood = { atMs: number; windows: UsageWindow[] };
+type LastGood = { atMs: number; windows: UsageWindow[]; identityKey?: string };
 
 const CACHE_DIR = process.env.CLAUDE_CACHE_DIR || path.join(process.cwd(), ".cache");
 
@@ -66,6 +66,9 @@ type AccountRuntime = {
     // Credential generation observed when this fetch started. A newer valid
     // dashboard/Keychain/file credential can recover a cached auth failure.
     credentialFingerprint: string | null;
+    // Account/org identity observed for this cached response. Switching the
+    // profile's login via /login invalidates the cache immediately.
+    identityKey: string | null;
   } | null;
   // In-memory token state. A refresh here rotates the refresh token, so the
   // result goes to our own cache and back into the profile's Claude Code
@@ -132,7 +135,8 @@ export function loadLastGoodFromDisk(file: string): LastGood | null {
     const p = parsed as Record<string, unknown>;
     if (typeof p.atMs !== "number" || !Number.isFinite(p.atMs)) return null;
     if (!Array.isArray(p.windows) || !p.windows.every(isUsageWindow)) return null;
-    return { atMs: p.atMs, windows: p.windows as UsageWindow[] };
+    const identityKey = typeof p.identityKey === "string" && p.identityKey.trim() !== "" ? p.identityKey : undefined;
+    return { atMs: p.atMs, windows: p.windows as UsageWindow[], ...(identityKey ? { identityKey } : {}) };
   } catch {
     return null;
   }
@@ -198,23 +202,42 @@ export function normalizeClaudeUsage(raw: unknown): UsageResult {
   return { ok: true, windows, bonusResets: normalizeClaudeBonusResets(r.cedar_ember) };
 }
 
-export async function fetchClaudeUsage(
+async function fetchClaudeUsageInternal(
   { forceRefresh = false, account = DEFAULT_CLAUDE_ACCOUNT }: { forceRefresh?: boolean; account?: ClaudeAccount } = {},
-): Promise<UsageResult> {
+): Promise<{ usage: UsageResult; identityKey: string | null }> {
   const rt = runtimeFor(account);
   // Polls arriving during a manual check share its updated result.
-  if (rt.inFlight) return rt.inFlight;
+  if (rt.inFlight) {
+    const usage = await rt.inFlight;
+    return { usage, identityKey: rt.cache?.identityKey ?? readAccountCredentials(rt).identityKey };
+  }
   const now = Date.now();
+  const creds = readAccountCredentials(rt);
+  if (!creds.memMatchesProfile) rt.memToken = null;
+  const identityChanged =
+    rt.cache?.identityKey != null
+    && creds.identityKey != null
+    && rt.cache.identityKey !== creds.identityKey;
+  if (identityChanged) {
+    rt.cache = null;
+    rt.rejectedAccessFingerprints.clear();
+    rt.failureLog = [];
+    if (rt.lastGood?.identityKey && rt.lastGood.identityKey !== creds.identityKey) {
+      rt.lastGood = null;
+    }
+  }
   if (rt.cache && now - rt.cache.at < rt.cache.ttl) {
     const cachedFetchFailed = !rt.cache.result.ok || rt.cache.result.staleReason != null;
     if (!cachedFetchFailed) {
-      if (!forceRefresh || now - rt.cache.at < MANUAL_REFRESH_MIN_MS) return rt.cache.result;
+      if (!forceRefresh || now - rt.cache.at < MANUAL_REFRESH_MIN_MS) {
+        return { usage: rt.cache.result, identityKey: creds.identityKey ?? rt.cache.identityKey };
+      }
     } else {
       // Manual checks still honor error/Retry-After backoff. Only a newer
       // credential can recover a cached auth failure before that TTL expires.
-      const currentCredential = loadStoredCreds(rt);
+      const currentCredential = pickFreshestCreds(creds.storedCandidates);
       if (!hasNewerUsableCredential(rt.cache.credentialFingerprint, currentCredential, now)) {
-        return rt.cache.result;
+        return { usage: rt.cache.result, identityKey: creds.identityKey ?? rt.cache.identityKey };
       }
     }
   }
@@ -222,39 +245,111 @@ export async function fetchClaudeUsage(
   // Multiple tabs/manual refreshes can arrive together. OAuth refresh tokens
   // rotate, so concurrent refreshes would race each other and invite 429s.
   // Share one in-flight fetch across every caller.
-  const credentialFingerprintAtStart = credentialFingerprint(loadStoredCreds(rt));
-  const request = doFetchClaudeUsage(rt).then((fresh) => {
+  const credentialFingerprintAtStart = credentialFingerprint(pickFreshestCreds(creds.storedCandidates));
+  const identityKeyAtStart = creds.identityKey;
+  const request = doFetchClaudeUsage(rt, identityKeyAtStart).then((fresh) => {
+    const finalIdentityKey = claudeAccountIdentityKey(rt.memToken) ?? identityKeyAtStart;
     rt.cache = {
       at: now,
       ttl: fresh.ttl,
       result: fresh.result,
       credentialFingerprint: credentialFingerprintAtStart,
+      identityKey: finalIdentityKey,
     };
     return fresh.result;
   });
   rt.inFlight = request;
   try {
-    return await request;
+    const usage = await request;
+    return { usage, identityKey: rt.cache?.identityKey ?? identityKeyAtStart };
   } finally {
     if (rt.inFlight === request) rt.inFlight = null;
   }
 }
 
+export async function fetchClaudeUsage(
+  opts: { forceRefresh?: boolean; account?: ClaudeAccount } = {},
+): Promise<UsageResult> {
+  return (await fetchClaudeUsageInternal(opts)).usage;
+}
+
 // Every configured account, fetched in parallel and returned in config order.
-// Each result stands alone: a failing account reports its own error.
+// Each result stands alone: a failing account reports its own error. If two
+// profiles resolve to the same Anthropic account/org, both are flagged with
+// `duplicateOf` so the UI warns that their meters are duplicated.
 export async function fetchAllClaudeUsage(accounts: ClaudeAccount[]): Promise<ClaudeAccountUsage[]> {
-  return Promise.all(accounts.map(async (account) => ({
-    id: account.id,
-    label: account.label,
-    usage: await fetchClaudeUsage({ account }),
-  })));
+  const entries = await Promise.all(accounts.map(async (account) => {
+    const { usage, identityKey } = await fetchClaudeUsageInternal({ account });
+    return {
+      account: { id: account.id, label: account.label, usage },
+      identityKey,
+    };
+  }));
+  return annotateDuplicateClaudeAccounts(entries);
 }
 
 type FetchResult = { result: UsageResult; ttl: number };
 
 // `scopes` is what the login was granted, when known; a refresh asks for the
 // same set so the rotated token keeps everything Claude Code relies on.
-export type StoredOauth = { accessToken: string; refreshToken: string; expiresAt: number; scopes?: string[] };
+// `accountUuid` / `organizationUuid` identify the logged-in plan so the
+// dashboard can warn if two profiles end up logged into the same account.
+export type StoredOauth = {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  scopes?: string[];
+  accountUuid?: string;
+  organizationUuid?: string;
+};
+
+// Identity key for a Claude plan meter. Usage limits apply per user+org, so
+// matching both avoids false positives across seats in a shared Team org and
+// across separate orgs owned by one user. Returns null when unknown.
+export function claudeAccountIdentityKey(
+  credential: { accountUuid?: string; organizationUuid?: string } | null | undefined,
+): string | null {
+  if (!credential) return null;
+  const account = credential.accountUuid?.trim();
+  const org = credential.organizationUuid?.trim();
+  if (account && org) return `${account}\0${org}`;
+  if (org) return `org:${org}`;
+  if (account) return `acct:${account}`;
+  return null;
+}
+
+// Pick the identity of the freshest credential that carries one (existing
+// dashboard caches predating identity fields fall through to Keychain/file).
+export function resolveAccountIdentityKey(
+  candidates: ({ expiresAt: number; accountUuid?: string; organizationUuid?: string } | null)[],
+): string | null {
+  const withIdentity = candidates
+    .filter((c): c is { expiresAt: number; accountUuid?: string; organizationUuid?: string } =>
+      c !== null && claudeAccountIdentityKey(c) !== null)
+    .sort((a, b) => b.expiresAt - a.expiresAt);
+  return withIdentity.length > 0 ? claudeAccountIdentityKey(withIdentity[0]) : null;
+}
+
+// Flag panels whose credentials point at the same Claude account/org. Only
+// panel labels leave the server; raw account/org UUIDs never reach the browser.
+export function annotateDuplicateClaudeAccounts(
+  entries: { account: ClaudeAccountUsage; identityKey: string | null }[],
+): ClaudeAccountUsage[] {
+  const groups = new Map<string, { index: number; label: string }[]>();
+  entries.forEach(({ account, identityKey }, index) => {
+    if (!identityKey) return;
+    const group = groups.get(identityKey);
+    if (group) group.push({ index, label: account.label });
+    else groups.set(identityKey, [{ index, label: account.label }]);
+  });
+  return entries.map(({ account, identityKey }, index) => {
+    if (!identityKey) return account;
+    const group = groups.get(identityKey);
+    if (!group || group.length < 2) return account;
+    const duplicateOf = group.filter((member) => member.index !== index).map((member) => member.label);
+    return { ...account, duplicateOf };
+  });
+}
 
 export function credentialFingerprint(credential: StoredOauth | null): string | null {
   if (!credential) return null;
@@ -297,6 +392,12 @@ function parseOauth(value: unknown): StoredOauth | null {
   const oauth: StoredOauth = { accessToken: o.accessToken, refreshToken: o.refreshToken, expiresAt: o.expiresAt };
   if (Array.isArray(o.scopes) && o.scopes.length > 0 && o.scopes.every((s) => typeof s === "string")) {
     oauth.scopes = o.scopes as string[];
+  }
+  if (typeof o.accountUuid === "string" && o.accountUuid.trim() !== "") {
+    oauth.accountUuid = o.accountUuid.trim();
+  }
+  if (typeof o.organizationUuid === "string" && o.organizationUuid.trim() !== "") {
+    oauth.organizationUuid = o.organizationUuid.trim();
   }
   return oauth;
 }
@@ -371,6 +472,10 @@ export function mergeRefreshedCredential(raw: string, refreshed: StoredOauth): s
   const current = (root as { claudeAiOauth?: unknown }).claudeAiOauth;
   const parsed = parseOauth(current);
   if (!parsed || parsed.expiresAt >= refreshed.expiresAt) return null;
+  const currentIdentity = claudeAccountIdentityKey(parsed);
+  const refreshedIdentity = claudeAccountIdentityKey(refreshed);
+  // Never overwrite a Keychain login after `/login` switched it to another account.
+  if (currentIdentity && refreshedIdentity && currentIdentity !== refreshedIdentity) return null;
   return JSON.stringify({
     ...(root as Record<string, unknown>),
     claudeAiOauth: {
@@ -418,13 +523,81 @@ function readFileCreds(rt: AccountRuntime): StoredOauth | null {
   }
 }
 
-function loadStoredCredentialCandidates(rt: AccountRuntime): StoredOauth[] {
-  return [loadDashboardOauth(rt.oauthCachePath), readKeychainCreds(rt), readFileCreds(rt)]
-    .filter((candidate): candidate is StoredOauth => candidate !== null);
+export type ScopedCredentials = {
+  storedCandidates: StoredOauth[];
+  candidates: StoredOauth[];
+  identityKey: string | null;
+  memMatchesProfile: boolean;
+};
+
+// Keep a profile's credentials scoped to the account Claude Code is currently
+// logged into. On macOS Keychain is the live login store (the JSON file and
+// dashboard cache may still hold an older login after `/login` switches
+// accounts), so a Keychain identity takes precedence, followed by the file.
+// Any cached/in-memory credential carrying a different identity is dropped,
+// and a legacy cache record sharing the same token inherits the profile's
+// identity metadata so refreshes persist it.
+export function scopeProfileCredentials(sources: {
+  keychain: StoredOauth | null;
+  file: StoredOauth | null;
+  dashboard: StoredOauth | null;
+  mem: StoredOauth | null;
+}): ScopedCredentials {
+  const authoritativeIdentity =
+    claudeAccountIdentityKey(sources.keychain) ?? claudeAccountIdentityKey(sources.file);
+  const matchesAuthoritative = (c: StoredOauth | null): c is StoredOauth => {
+    if (!c) return false;
+    if (!authoritativeIdentity) return true;
+    const id = claudeAccountIdentityKey(c);
+    return id === null || id === authoritativeIdentity;
+  };
+
+  const keptKeychain = matchesAuthoritative(sources.keychain) ? sources.keychain : null;
+  const keptFile = matchesAuthoritative(sources.file) ? sources.file : null;
+  const keptDashboard = matchesAuthoritative(sources.dashboard) ? sources.dashboard : null;
+  const memMatchesProfile = matchesAuthoritative(sources.mem);
+  const keptMem = memMatchesProfile ? sources.mem : null;
+
+  const rawStored = [keptKeychain, keptFile, keptDashboard].filter(
+    (candidate): candidate is StoredOauth => candidate !== null,
+  );
+  const rawAll = keptMem ? [keptMem, ...rawStored] : rawStored;
+
+  const identityByAccess = new Map<string, { accountUuid?: string; organizationUuid?: string }>();
+  const identityByRefresh = new Map<string, { accountUuid?: string; organizationUuid?: string }>();
+  for (const c of rawAll) {
+    if (!c.accountUuid && !c.organizationUuid) continue;
+    const id = {
+      ...(c.accountUuid ? { accountUuid: c.accountUuid } : {}),
+      ...(c.organizationUuid ? { organizationUuid: c.organizationUuid } : {}),
+    };
+    if (!identityByAccess.has(c.accessToken)) identityByAccess.set(c.accessToken, id);
+    if (!identityByRefresh.has(c.refreshToken)) identityByRefresh.set(c.refreshToken, id);
+  }
+  const enrich = (c: StoredOauth): StoredOauth => {
+    if (c.accountUuid && c.organizationUuid) return c;
+    const id = identityByAccess.get(c.accessToken) ?? identityByRefresh.get(c.refreshToken);
+    if (!id) return c;
+    return {
+      ...c,
+      ...(!c.accountUuid && id.accountUuid ? { accountUuid: id.accountUuid } : {}),
+      ...(!c.organizationUuid && id.organizationUuid ? { organizationUuid: id.organizationUuid } : {}),
+    };
+  };
+
+  const storedCandidates = rawStored.map(enrich);
+  const candidates = keptMem ? [enrich(keptMem), ...storedCandidates] : storedCandidates;
+  const identityKey = authoritativeIdentity ?? resolveAccountIdentityKey(candidates);
+  return { storedCandidates, candidates, identityKey, memMatchesProfile };
 }
 
-function loadStoredCreds(rt: AccountRuntime): StoredOauth | null {
-  return pickFreshestCreds(loadStoredCredentialCandidates(rt));
+function readAccountCredentials(rt: AccountRuntime): ScopedCredentials {
+  return scopeProfileCredentials({
+    keychain: readKeychainCreds(rt),
+    file: readFileCreds(rt),
+    dashboard: loadDashboardOauth(rt.oauthCachePath),
+    mem: rt.memToken,
+  });
 }
 
 type TokenResult = { token: string } | { error: string; retryAfterMs?: number };
@@ -446,34 +619,64 @@ export function orderRefreshCredentialTokens(
   return orderRefreshCandidates(candidates).map((candidate) => candidate.refreshToken);
 }
 
-type RefreshCandidate = { refreshToken: string; scopes?: string[] };
+type RefreshCandidate = {
+  refreshToken: string;
+  scopes?: string[];
+  accountUuid?: string;
+  organizationUuid?: string;
+};
 
 // Freshest first, one entry per refresh token, each carrying the scopes its
 // own record was granted. A refresh can't widen a grant (the endpoint answers
 // 400 invalid_scope), so scopes never pass from one record to another.
 export function orderRefreshCandidates(
-  candidates: ({ refreshToken: string; expiresAt: number; scopes?: string[] } | null)[],
+  candidates: ({
+    refreshToken: string;
+    expiresAt: number;
+    scopes?: string[];
+    accountUuid?: string;
+    organizationUuid?: string;
+  } | null)[],
 ): RefreshCandidate[] {
-  const seen = new Set<string>();
-  return candidates
-    .filter((c): c is { refreshToken: string; expiresAt: number; scopes?: string[] } => c !== null)
-    .sort((a, b) => b.expiresAt - a.expiresAt)
-    .flatMap((c) => {
-      if (seen.has(c.refreshToken)) return [];
-      seen.add(c.refreshToken);
-      return [{ refreshToken: c.refreshToken, ...(c.scopes ? { scopes: c.scopes } : {}) }];
-    });
+  const byToken = new Map<string, RefreshCandidate>();
+  const ordered: RefreshCandidate[] = [];
+  for (const c of candidates
+    .filter((c): c is {
+      refreshToken: string;
+      expiresAt: number;
+      scopes?: string[];
+      accountUuid?: string;
+      organizationUuid?: string;
+    } => c !== null)
+    .sort((a, b) => b.expiresAt - a.expiresAt)) {
+    const existing = byToken.get(c.refreshToken);
+    if (existing) {
+      if (!existing.accountUuid && c.accountUuid) existing.accountUuid = c.accountUuid;
+      if (!existing.organizationUuid && c.organizationUuid) existing.organizationUuid = c.organizationUuid;
+      continue;
+    }
+    const entry: RefreshCandidate = {
+      refreshToken: c.refreshToken,
+      ...(c.scopes ? { scopes: c.scopes } : {}),
+      ...(c.accountUuid ? { accountUuid: c.accountUuid } : {}),
+      ...(c.organizationUuid ? { organizationUuid: c.organizationUuid } : {}),
+    };
+    byToken.set(c.refreshToken, entry);
+    ordered.push(entry);
+  }
+  return ordered;
 }
 
 async function getValidToken(rt: AccountRuntime, rejectedAccessToken?: string): Promise<TokenResult> {
   // Re-read storage even when memory is still valid: Claude Code may have
-  // rotated a newer credential in the meantime. On a 401, exclude the token
-  // that just failed so recovery uses a different stored token or refreshes.
-  const stored = loadStoredCredentialCandidates(rt);
+  // rotated a newer credential in the meantime (or switched accounts via
+  // /login). On a 401, exclude the token that just failed so recovery uses a
+  // different stored token or refreshes.
+  const creds = readAccountCredentials(rt);
+  if (!creds.memMatchesProfile) rt.memToken = null;
   const now = Date.now();
-  const usable = pickFreshestCreds([rt.memToken, ...stored].filter((candidate) =>
-    candidate != null
-      && candidate.accessToken !== rejectedAccessToken
+  const usable = pickFreshestCreds(creds.candidates.filter((candidate) =>
+    candidate.accessToken !== rejectedAccessToken
       && !rt.rejectedAccessFingerprints.has(accessTokenFingerprint(candidate.accessToken))
       && now < candidate.expiresAt - REFRESH_SKEW_MS
   ));
@@ -483,7 +686,7 @@ async function getValidToken(rt: AccountRuntime, rejectedAccessToken?: string): 
   }
 
   // Even a rejected/expired access token can carry a usable refresh token.
-  const refreshCandidates = orderRefreshCandidates([rt.memToken, ...stored]);
+  const refreshCandidates = orderRefreshCandidates(creds.candidates);
   if (refreshCandidates.length === 0) {
     if (!rt.account.configDir) {
       return { error: "cannot read Claude credentials (no dashboard cache, Keychain item, or ~/.claude/.credentials.json)" };
@@ -497,8 +700,8 @@ async function getValidToken(rt: AccountRuntime, rejectedAccessToken?: string): 
   // Token is expired (or near it) — refresh against the OAuth provider,
   // falling through to the next candidate when one is rejected outright.
   let lastError = "no refresh token available";
-  for (const { refreshToken, scopes } of refreshCandidates) {
-    const attempt = await refreshAccessToken(refreshToken, rt.account, scopes);
+  for (const { refreshToken, scopes, accountUuid, organizationUuid } of refreshCandidates) {
+    const attempt = await refreshAccessToken(refreshToken, rt.account, scopes, { accountUuid, organizationUuid });
     if ("token" in attempt) return { token: attempt.token };
     if (attempt.stop) return { error: attempt.error, retryAfterMs: attempt.retryAfterMs };
     lastError = attempt.error;
@@ -518,6 +721,7 @@ export async function refreshAccessToken(
   refreshToken: string,
   account: ClaudeAccount,
   scopes?: string[],
+  identity?: { accountUuid?: string; organizationUuid?: string },
 ): Promise<RefreshAttempt> {
   const rt = runtimeFor(account);
   // Match Claude Code's current OAuth client: Anthropic's token endpoint
@@ -565,6 +769,8 @@ export async function refreshAccessToken(
       expiresAt: Date.now() + body.expires_in * 1000,
       refreshToken: body.refresh_token ?? refreshToken,
       ...(granted?.length ? { scopes: granted } : {}),
+      ...(identity?.accountUuid ? { accountUuid: identity.accountUuid } : {}),
+      ...(identity?.organizationUuid ? { organizationUuid: identity.organizationUuid } : {}),
     };
     rt.memToken = refreshed;
     // Keep the rotated credential in the dashboard's private cache (it
@@ -610,13 +816,20 @@ export function calculateRateLimitBackoff(retryAfterMs: number | null, streak: n
   return Math.min(RATELIMIT_TTL_MS * (2 ** exponent), MAX_RATELIMIT_TTL_MS);
 }
 
-async function doFetchClaudeUsage(rt: AccountRuntime): Promise<FetchResult> {
+async function doFetchClaudeUsage(rt: AccountRuntime, identityKeyAtStart: string | null): Promise<FetchResult> {
   const fresh = await fetchFresh(rt);
+  const currentIdentity = claudeAccountIdentityKey(rt.memToken) ?? identityKeyAtStart;
 
   if (fresh.result.ok) {
     // Cache a copy of the windows so future failures can fall back to this,
-    // in memory and on disk (to survive restarts).
-    rt.lastGood = { atMs: Date.now(), windows: fresh.result.windows };
+    // in memory and on disk (to survive restarts). Tag with identityKey so
+    // switching accounts on a profile never falls back to another account's
+    // meters.
+    rt.lastGood = {
+      atMs: Date.now(),
+      windows: fresh.result.windows,
+      ...(currentIdentity ? { identityKey: currentIdentity } : {}),
+    };
     persistLastGood(rt.lastGood, rt.lastGoodPath);
     return withFailures(rt, fresh);
   }
@@ -629,7 +842,7 @@ async function doFetchClaudeUsage(rt: AccountRuntime): Promise<FetchResult> {
   // Seed from disk if this process hasn't fetched successfully yet (e.g. right
   // after a dev-server restart) so the dashboard shows stale data, not blank.
   if (!rt.lastGood) rt.lastGood = loadLastGoodFromDisk(rt.lastGoodPath);
-  return withFailures(rt, applyStaleFallback(fresh, rt.lastGood, Date.now()));
+  return withFailures(rt, applyStaleFallback(fresh, rt.lastGood, Date.now(), currentIdentity));
 }
 
 function withFailures(rt: AccountRuntime, fetch: FetchResult): FetchResult {
@@ -640,14 +853,19 @@ function withFailures(rt: AccountRuntime, fetch: FetchResult): FetchResult {
 // On failure, serve a recent successful snapshot with snapshotAt so the UI
 // renders its stale treatment ("stale · Xm old"), carrying the underlying
 // error as staleReason so the UI can say why. Keeps the original error TTL
-// so back-off windows aren't bypassed.
+// so back-off windows aren't bypassed. Never falls back to another account's
+// snapshot when both identities are known and differ.
 export function applyStaleFallback(
   fresh: FetchResult,
   lastGood: LastGood | null,
   nowMs: number,
+  currentIdentityKey?: string | null,
 ): FetchResult {
   if (fresh.result.ok) return fresh;
   if (!lastGood || nowMs - lastGood.atMs >= MAX_STALE_MS) return fresh;
+  if (currentIdentityKey && lastGood.identityKey && currentIdentityKey !== lastGood.identityKey) {
+    return fresh;
+  }
   return {
     result: {
       ok: true,

@@ -21,6 +21,10 @@ import {
   credentialFingerprint,
   mergeRefreshedCredential,
   orderRefreshCandidates,
+  claudeAccountIdentityKey,
+  resolveAccountIdentityKey,
+  annotateDuplicateClaudeAccounts,
+  scopeProfileCredentials,
 } from "../claude";
 import { DEFAULT_CLAUDE_ACCOUNT } from "../claudeAccounts";
 
@@ -124,6 +128,15 @@ describe("orderRefreshTokens", () => {
       { refreshToken: "new", expiresAt: 3000 },
       { refreshToken: "old", expiresAt: 2000 },
     ])).toEqual(["new", "old"]);
+  });
+
+  it("backfills missing account/org identity from duplicate records sharing a refresh token", () => {
+    expect(orderRefreshCandidates([
+      { refreshToken: "shared", expiresAt: 2000, scopes: ["user:inference"] },
+      { refreshToken: "shared", expiresAt: 2000, scopes: ["stale"], accountUuid: "a1", organizationUuid: "o1" },
+    ])).toEqual([
+      { refreshToken: "shared", scopes: ["user:inference"], accountUuid: "a1", organizationUuid: "o1" },
+    ]);
   });
 });
 
@@ -264,6 +277,21 @@ describe("mergeRefreshedCredential", () => {
     expect(mergeRefreshedCredential(JSON.stringify({ somethingElse: {} }), refreshed)).toBe(null);
     expect(mergeRefreshedCredential(JSON.stringify({ claudeAiOauth: { accessToken: "only" } }), refreshed)).toBe(null);
   });
+
+  it("refuses to overwrite Keychain after /login switched it to a different account", () => {
+    const otherAccount = { ...stored, accountUuid: "acct-b", organizationUuid: "org-b" };
+    expect(mergeRefreshedCredential(
+      JSON.stringify({ claudeAiOauth: otherAccount }),
+      { ...refreshed, accountUuid: "acct-a", organizationUuid: "org-a" },
+    )).toBe(null);
+
+    const sameAccount = mergeRefreshedCredential(
+      JSON.stringify({ claudeAiOauth: otherAccount }),
+      { ...refreshed, accountUuid: "acct-b", organizationUuid: "org-b" },
+    );
+    expect(sameAccount).not.toBe(null);
+    expect(JSON.parse(sameAccount!).claudeAiOauth.accessToken).toBe("new-access");
+  });
 });
 
 describe("calculateRateLimitBackoff", () => {
@@ -375,6 +403,12 @@ describe("applyStaleFallback", () => {
     const okRes = { result: { ok: true as const, windows: lastGood.windows }, ttl: 90_000 };
     expect(applyStaleFallback(okRes, lastGood, nowMs)).toBe(okRes);
   });
+
+  it("never falls back to a snapshot from a different account", () => {
+    const otherAcctLastGood = { ...lastGood, identityKey: "acct-a\0org-a" };
+    expect(applyStaleFallback(failed, otherAcctLastGood, nowMs, "acct-b\0org-b")).toBe(failed);
+    expect(applyStaleFallback(failed, otherAcctLastGood, nowMs, "acct-a\0org-a").result.ok).toBe(true);
+  });
 });
 
 describe("last-good disk cache", () => {
@@ -387,6 +421,9 @@ describe("last-good disk cache", () => {
   it("round-trips a snapshot through disk", () => {
     persistLastGood(lg, file);
     expect(loadLastGoodFromDisk(file)).toEqual(lg);
+    const tagged = { ...lg, identityKey: "acct-1\0org-1" };
+    persistLastGood(tagged, file);
+    expect(loadLastGoodFromDisk(file)).toEqual(tagged);
     fs.rmSync(file, { force: true });
   });
 
@@ -408,5 +445,88 @@ describe("last-good disk cache", () => {
     fs.writeFileSync(file, JSON.stringify({ atMs: 1, windows: [{ label: "5h" }] }));
     expect(loadLastGoodFromDisk(file)).toBe(null);
     fs.rmSync(file, { force: true });
+  });
+});
+
+describe("duplicate Claude account detection", () => {
+  const okUsage = { ok: true as const, windows: [{ label: "5h", usedPercent: 10 }] };
+
+  it("builds distinct identity keys per user+org and returns null when unknown", () => {
+    expect(claudeAccountIdentityKey(null)).toBeNull();
+    expect(claudeAccountIdentityKey({})).toBeNull();
+    expect(claudeAccountIdentityKey({ accountUuid: "a1", organizationUuid: "o1" }))
+      .toBe(claudeAccountIdentityKey({ accountUuid: "a1", organizationUuid: "o1" }));
+    // Different users in the same Team org keep separate meters.
+    expect(claudeAccountIdentityKey({ accountUuid: "a1", organizationUuid: "o1" }))
+      .not.toBe(claudeAccountIdentityKey({ accountUuid: "a2", organizationUuid: "o1" }));
+    // Same user in two separate orgs keeps separate meters.
+    expect(claudeAccountIdentityKey({ accountUuid: "a1", organizationUuid: "o1" }))
+      .not.toBe(claudeAccountIdentityKey({ accountUuid: "a1", organizationUuid: "o2" }));
+  });
+
+  it("picks the freshest credential that carries identity fields", () => {
+    // Existing dashboard caches without identity fields fall through to Keychain.
+    expect(resolveAccountIdentityKey([
+      { expiresAt: 3000 },
+      { expiresAt: 2000, accountUuid: "a-new", organizationUuid: "o-new" },
+      { expiresAt: 1000, accountUuid: "a-old", organizationUuid: "o-old" },
+    ])).toBe("a-new\0o-new");
+    expect(resolveAccountIdentityKey([{ expiresAt: 1000 }, null])).toBeNull();
+  });
+
+  it("flags panels sharing the same identity key with the other panel labels", () => {
+    const result = annotateDuplicateClaudeAccounts([
+      { account: { id: "personal", label: "Claude · personal", usage: okUsage }, identityKey: "a1\0o1" },
+      { account: { id: "sogni", label: "Claude · sogni", usage: okUsage }, identityKey: "a1\0o1" },
+      { account: { id: "other", label: "Claude · other", usage: okUsage }, identityKey: "a2\0o2" },
+      { account: { id: "unknown", label: "Claude · unknown", usage: okUsage }, identityKey: null },
+    ]);
+    expect(result).toEqual([
+      { id: "personal", label: "Claude · personal", usage: okUsage, duplicateOf: ["Claude · sogni"] },
+      { id: "sogni", label: "Claude · sogni", usage: okUsage, duplicateOf: ["Claude · personal"] },
+      { id: "other", label: "Claude · other", usage: okUsage },
+      { id: "unknown", label: "Claude · unknown", usage: okUsage },
+    ]);
+  });
+
+  it("scopes credentials to the profile's Keychain account and enriches legacy caches", () => {
+    const keychainB = {
+      accessToken: "tok-b",
+      refreshToken: "ref-b",
+      expiresAt: 1000,
+      accountUuid: "acct-b",
+      organizationUuid: "org-b",
+    };
+    const staleDashboardA = {
+      accessToken: "tok-a",
+      refreshToken: "ref-a",
+      expiresAt: 9999,
+      accountUuid: "acct-a",
+      organizationUuid: "org-a",
+    };
+    const scoped = scopeProfileCredentials({
+      keychain: keychainB,
+      file: staleDashboardA,
+      dashboard: staleDashboardA,
+      mem: staleDashboardA,
+    });
+    expect(scoped.identityKey).toBe("acct-b\0org-b");
+    expect(scoped.memMatchesProfile).toBe(false);
+    expect(scoped.candidates).toEqual([keychainB]);
+    expect(scoped.storedCandidates).toEqual([keychainB]);
+
+    // A legacy dashboard cache without identity fields inherits Keychain's
+    // identity when it carries the same token.
+    const legacyDashboard = { accessToken: "tok-b", refreshToken: "ref-b", expiresAt: 1000 };
+    const enriched = scopeProfileCredentials({
+      keychain: keychainB,
+      file: null,
+      dashboard: legacyDashboard,
+      mem: null,
+    });
+    expect(enriched.storedCandidates).toEqual([
+      keychainB,
+      { ...legacyDashboard, accountUuid: "acct-b", organizationUuid: "org-b" },
+    ]);
   });
 });

@@ -5,8 +5,9 @@ A self-hosted personal dashboard. At a glance it shows:
 - **Life & year progress** — what fraction of your life expectancy you've lived
   (age, years remaining) plus a 12-month strip for the current year, color-coded
   by month, with the live month filling in real time.
-- **AI usage limits** — live Claude Code and Codex rate-limit gauges for every
-  window the account currently exposes, with reset countdowns.
+- **AI usage limits** — live Claude Code, Codex, and Google Antigravity (`agy`)
+  rate-limit gauges for every window the account currently exposes, with reset
+  countdowns.
 - **Analytics** — grouped bar charts of recent daily metrics per location (e.g.
   batches/photos generated and prints requested/completed), driven entirely by
   numbers you keep in config.
@@ -148,8 +149,8 @@ This tab only reads sensors and AC settings; it does not send AC commands.
 ## Requirements
 - Node 22+ (24 recommended)
 - macOS or Linux (paths assume `~/.claude` and `~/.codex`)
-- Both Claude Code and Codex must have been run at least once on this machine
-  (for the usage gauges)
+- Claude Code, Codex, and Google Antigravity (`agy`) signed in at least once on
+  this machine (for their respective usage gauges)
 - The Tailscale CLI on this host, and this host joined to your tailnet, for the
   Servers panel (optional — leave `tailscaleHosts` empty to hide it)
 - An Oura developer app with the `daily` scope, for the Oura panel (optional)
@@ -645,6 +646,20 @@ minimum 5).
   `~/.codex/logs_2.sqlite`, but Codex >= 0.135 stopped writing it.) Requires the
   `codex` binary on PATH; Codex can expose one or two windows, and the dashboard
   renders every usable one. If the call fails, the panel shows the error.
+- **Google AGY limits** are fetched from Antigravity's Cloud Code quota-summary
+  endpoint (`daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`)
+  using the OAuth credential stored by `agy` in the OS keyring (`service: "gemini"`,
+  `account: "antigravity"` on macOS Keychain or Linux Secret Service). Both the
+  Gemini and Claude/GPT model-group pools (5h and weekly windows) are shown with
+  reset countdowns, and hovering a gauge lists the models sharing that pool. When
+  the short-lived access token expires or returns 401 (and a refresh token exists
+  in the keyring), the server refreshes it automatically by running `agy models`
+  with `AGY_CLI_DISABLE_AUTO_UPDATE=true` and re-reading the keyring — no Google
+  OAuth client secret is stored in the repo, and tokens never leave the server.
+  Set `ANTIGRAVITY_CLI_PATH` if `agy` is installed outside `PATH` / `~/.local/bin`.
+  Responses are cached for 60s, rate-limit `Retry-After` headers are honored, and
+  the last good snapshot is persisted in `.cache/agy-last-good.json` for stale
+  fallback across outages or restarts.
 - **Claude limits** are fetched from Anthropic's OAuth usage endpoint, once per
   account in `claudeAccounts` (see "Claude accounts"). Each account has its own
   token, cache, backoff and failure log, so one account being rate limited or

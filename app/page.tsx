@@ -52,6 +52,7 @@ export default function Page() {
   // Id of the account whose manual reset check is in flight.
   const [claudeChecking, setClaudeChecking] = useState<string | null>(null);
   const [codex, setCodex]   = useState<UsageResult | null>(null);
+  const [agy, setAgy]       = useState<UsageResult | null>(null);
   const [events, setEvents] = useState<EventsResult | null>(null);
   const [servers, setServers] = useState<ServersResult | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsResult | null>(null);
@@ -88,9 +89,10 @@ export default function Page() {
       : `/api/oura?dayOffset=${ouraDayOffset}`;
     const ouraRequest = ++ouraRequestSeq.current;
     const claudeRequest = ++claudeRequestSeq.current;
-    const [c, x, e, s, a, cl, ll, o] = await Promise.all([
+    const [c, x, ag, e, s, a, cl, ll, o] = await Promise.all([
       safeFetch<ClaudeAccountsResult>("/api/usage/claude/accounts"),
       safeFetch<UsageResult>("/api/usage/codex"),
+      safeFetch<UsageResult>("/api/usage/agy"),
       safeFetch<EventsResult>("/api/events"),
       safeFetch<ServersResult>("/api/tailscale"),
       safeFetch<AnalyticsResult>(analyticsUrl),
@@ -103,6 +105,7 @@ export default function Page() {
       setClaudeChecking(null);
     }
     setCodex(x as UsageResult);
+    setAgy(ag as UsageResult);
     setEvents(e as EventsResult);
     setServers(s as ServersResult);
     setAnalytics(a as AnalyticsResult);
@@ -146,6 +149,10 @@ export default function Page() {
     updated != null ? new Date(updated * 1000).toLocaleTimeString() : "—";
   // Before the first response, show one Claude Code skeleton panel.
   const claudePanels = claude ?? [{ id: "default", label: "Claude Code", usage: null }];
+  // Keep 2 or 4 usage panels in a balanced 2-column grid (avoids a 3+1 orphan
+  // row with two Claude accounts + Codex + Google AGY); 3 or 5+ auto-fit.
+  const usagePanelCount = claudePanels.length + 2;
+  const usageGridClass = usagePanelCount === 2 || usagePanelCount === 4 ? "grid-2" : "grid-usage";
 
   return (
     <main style={{ padding: 24, display: "flex", flexDirection: "column", gap: 24, maxWidth: 1200, margin: "0 auto" }}>
@@ -168,16 +175,18 @@ export default function Page() {
         onDayOffsetChange={changeOuraDayOffset}
       />
 
-      <div className={`grid ${claudePanels.length > 1 ? "grid-usage" : "grid-2"}`}>
+      <div className={`grid ${usageGridClass}`}>
         {claudePanels.map(account => (
           <UsagePanel
             key={account.id}
             title={account.label}
             data={account.usage}
+            duplicateOf={"duplicateOf" in account ? account.duplicateOf : undefined}
             resetControl={{ loading: claudeChecking === account.id, onCheck: () => checkClaudeReset(account.id) }}
           />
         ))}
         <UsagePanel title="Codex" data={codex} />
+        <UsagePanel title="Google AGY" data={agy} />
       </div>
 
       <ChecklistPanel data={checklists} />
@@ -197,15 +206,33 @@ export default function Page() {
   );
 }
 
-function UsagePanel({ title, data, resetControl }: {
+function UsagePanel({ title, data, duplicateOf, resetControl }: {
   title: string;
   data: UsageResult | null;
+  duplicateOf?: string[];
   resetControl?: { loading: boolean; onCheck: () => void };
 }) {
+  const duplicateBanner = duplicateOf && duplicateOf.length > 0 ? (
+    <div
+      role="alert"
+      style={{
+        background: "rgba(245, 158, 11, 0.1)",
+        border: "1px solid rgba(245, 158, 11, 0.35)",
+        borderRadius: 8,
+        padding: "8px 10px",
+        color: "#fbbf24",
+        fontSize: 12,
+        lineHeight: 1.4,
+      }}
+    >
+      ⚠ Same Claude account as {duplicateOf.join(", ")} — meters are duplicated. Re-login this profile with its own account.
+    </div>
+  ) : null;
   if (!data) return <Panel title={title}><GaugeSkeleton /></Panel>;
   if (!data.ok) {
     return (
       <Panel title={title}>
+        {duplicateBanner}
         <Unavailable reason={data.error} />
         <FailureLog failures={data.failures} />
       </Panel>
@@ -221,6 +248,7 @@ function UsagePanel({ title, data, resetControl }: {
     : `${formatAge(ageSec)} old`;
   return (
     <Panel title={title} footer={footer}>
+      {duplicateBanner}
       {isStale && (
         <p style={{ color: "#f59e0b", fontSize: 13, margin: 0 }}>
           Snapshot is {formatAge(ageSec)} old — run {title} to refresh.
@@ -233,7 +261,7 @@ function UsagePanel({ title, data, resetControl }: {
       )}
       <div style={{ opacity: isStale ? 0.4 : 1, display: "flex", flexDirection: "column", gap: 12 }}>
         {data.windows.map(w => (
-          <LimitGauge key={w.label} label={w.label} usedPercent={w.usedPercent} resetAt={w.resetAt} windowSecs={w.windowSecs} stale={isStale} />
+          <LimitGauge key={w.label} label={w.label} usedPercent={w.usedPercent} resetAt={w.resetAt} windowSecs={w.windowSecs} detail={w.detail} stale={isStale} />
         ))}
         {data.bankedResets && <BankedResets summary={data.bankedResets} stale={isStale} />}
       </div>

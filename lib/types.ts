@@ -5,6 +5,7 @@ export type UsageWindow = {
   usedPercent: number;
   resetAt?: number;   // unix seconds; omitted when no reset is scheduled
   windowSecs?: number; // window duration in seconds; omitted when unknown
+  detail?: string;    // optional tooltip description (e.g. models in a quota group)
 };
 
 // Display-safe details for one banked Codex rate-limit reset. The app-server's
@@ -54,7 +55,9 @@ export type UsageResult =
 
 // One configured Claude account's usage, as sent to the browser. Only the id
 // and label identify it; the profile folder and credentials stay server-side.
-export type ClaudeAccountUsage = { id: string; label: string; usage: UsageResult };
+// `duplicateOf` names other configured panels whose stored login belongs to
+// the same Anthropic account/org (never exposing raw UUIDs or emails).
+export type ClaudeAccountUsage = { id: string; label: string; usage: UsageResult; duplicateOf?: string[] };
 
 export type ClaudeAccountsResult = { accounts: ClaudeAccountUsage[] };
 

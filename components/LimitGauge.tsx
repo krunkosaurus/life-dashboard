@@ -20,8 +20,8 @@ function fmtCountdown(secs: number): string {
   return `${h.toString().padStart(2, "0")}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
 }
 
-export function LimitGauge({ label, usedPercent, resetAt, windowSecs, stale = false }: {
-  label: string; usedPercent: number; resetAt?: number; windowSecs?: number; stale?: boolean;
+export function LimitGauge({ label, usedPercent, resetAt, windowSecs, detail, stale = false }: {
+  label: string; usedPercent: number; resetAt?: number; windowSecs?: number; detail?: string; stale?: boolean;
 }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   useEffect(() => {
@@ -40,7 +40,7 @@ export function LimitGauge({ label, usedPercent, resetAt, windowSecs, stale = fa
     ? Math.min(100, Math.max(0, ((windowSecs - remaining) / windowSecs) * 100))
     : null;
   return (
-    <div>
+    <div title={detail}>
       <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 6 }}>
         <span style={{ color: "#9aa6b8" }}>{label}</span>
         <span>

@@ -212,4 +212,109 @@ describe("multiple Claude accounts", () => {
     expect(logged).toMatch(/Claude Code-credentials-[0-9a-f]{8}/);
     expect(logged).toContain("/Users/test/.claude-ghost-nocreds/.credentials.json");
   });
+
+  it("flags configured accounts whose Keychain logins belong to the same Claude account", async () => {
+    const personalService = `Claude Code-credentials-${profileHash(personal.configDir)}`;
+    const sharedIdentity = {
+      accountUuid: "acct-shared",
+      organizationUuid: "org-shared",
+      expiresAt: Date.parse("2026-09-23T07:00:00Z"),
+    };
+    keychain.items.set("Claude Code-credentials", JSON.stringify({
+      claudeAiOauth: { accessToken: "tok-sogni", refreshToken: "ref-sogni", ...sharedIdentity },
+    }));
+    keychain.items.set(personalService, JSON.stringify({
+      claudeAiOauth: { accessToken: "tok-personal", refreshToken: "ref-personal", ...sharedIdentity },
+    }));
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(success));
+    const { fetchAllClaudeUsage } = await import("../claude");
+    const all = await fetchAllClaudeUsage([
+      { id: "personal", label: "Claude · personal", configDir: personal.configDir },
+      { id: "sogni", label: "Claude · sogni" },
+    ]);
+    expect(all.map(a => ({ id: a.id, duplicateOf: a.duplicateOf }))).toEqual([
+      { id: "personal", duplicateOf: ["Claude · sogni"] },
+      { id: "sogni", duplicateOf: ["Claude · personal"] },
+    ]);
+    // Raw UUIDs never leak to the browser payload.
+    expect(JSON.stringify(all)).not.toContain("acct-shared");
+    expect(JSON.stringify(all)).not.toContain("org-shared");
+
+    // Once the default profile signs into a distinct org, the warning clears.
+    keychain.items.set("Claude Code-credentials", JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "tok-sogni-fixed",
+        refreshToken: "ref-sogni-fixed",
+        accountUuid: "acct-sogni",
+        organizationUuid: "org-sogni",
+        expiresAt: Date.parse("2026-09-23T09:00:00Z"),
+      },
+    }));
+    const afterFix = await fetchAllClaudeUsage([
+      { id: "personal", label: "Claude · personal", configDir: personal.configDir },
+      { id: "sogni", label: "Claude · sogni" },
+    ]);
+    expect(afterFix.map(a => ({ id: a.id, duplicateOf: a.duplicateOf }))).toEqual([
+      { id: "personal", duplicateOf: undefined },
+      { id: "sogni", duplicateOf: undefined },
+    ]);
+  });
+
+  it("immediately invalidates cached usage and skips stale fallback when Keychain switches accounts", async () => {
+    keychain.items.set("Claude Code-credentials", JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "tok-a",
+        refreshToken: "ref-a",
+        accountUuid: "acct-a",
+        organizationUuid: "org-a",
+        expiresAt: Date.parse("2026-09-23T08:00:00Z"),
+      },
+    }));
+    const usageFor = (pct: number) => new Response(JSON.stringify({
+      five_hour: { utilization: pct, resets_at: "2026-09-23T09:00:00Z" },
+      seven_day: { utilization: pct, resets_at: "2026-09-30T00:00:00Z" },
+    }), { status: 200 });
+    const fetchMock = vi.fn().mockImplementation((_url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string>).Authorization;
+      if (auth === "Bearer tok-a") return usageFor(90);
+      if (auth === "Bearer tok-b") return usageFor(5);
+      return new Response("", { status: 500 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { fetchClaudeUsage } = await import("../claude");
+
+    const first = await fetchClaudeUsage();
+    expect(first.ok && first.windows[0].usedPercent).toBe(90);
+
+    // Profile switches via /login to acct-b within the 90s cache TTL, even with
+    // an earlier expiresAt than acct-a's in-memory token.
+    keychain.items.set("Claude Code-credentials", JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "tok-b",
+        refreshToken: "ref-b",
+        accountUuid: "acct-b",
+        organizationUuid: "org-b",
+        expiresAt: Date.parse("2026-09-23T06:00:00Z"),
+      },
+    }));
+    const second = await fetchClaudeUsage();
+    expect(second.ok && second.windows[0].usedPercent).toBe(5);
+    expect(authorization(fetchMock.mock.calls[1])).toBe("Bearer tok-b");
+
+    // If a third account fails to fetch right after switching, never show
+    // acct-b's stale meters under it.
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    keychain.items.set("Claude Code-credentials", JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "tok-c",
+        refreshToken: "ref-c",
+        accountUuid: "acct-c",
+        organizationUuid: "org-c",
+        expiresAt: Date.parse("2026-09-23T06:00:00Z"),
+      },
+    }));
+    const third = await fetchClaudeUsage();
+    errorSpy.mockRestore();
+    expect(third.ok).toBe(false);
+  });
 });
