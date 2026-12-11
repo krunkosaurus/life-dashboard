@@ -30,6 +30,7 @@ const SUCCESS_TTL_MS = 60_000;
 // A timed-out upstream should not be hammered once per open dashboard tab.
 // Keep serving its last-good data for a few polls before trying it again.
 const ERROR_TTL_MS = 5 * 60_000;
+const LOGIN_ERROR_MAX_BACKOFF_MS = 60 * 60_000;
 // Re-login when the bearer token has less than this long left to live.
 const TOKEN_SKEW_S = 600;
 // Rows stamped further in the future than this are treated as bogus.
@@ -450,9 +451,44 @@ export function decodeJwtExp(token: string): number | null {
 
 type Session = { token: string; exp: number | null };
 
+class NonRetryableLoginError extends Error {
+  readonly nonRetryable = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "NonRetryableLoginError";
+  }
+}
+
+type LoginBlockedState = { authKey: string; message: string };
+type LoginBackoffState = { authKey: string; message: string; retryAfterMs: number; attempts: number };
+
 let session: Session | null = null;
 let sessionLoaded = false;
 let loginInFlight: Promise<Session> | null = null;
+let loginBlocked: LoginBlockedState | null = null;
+let loginBackoff: LoginBackoffState | null = null;
+
+function authFingerprint(auth: LiveLogAuthInput): string {
+  return JSON.stringify(auth);
+}
+
+function hasTwoFactorChallenge(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const check = (obj: unknown): boolean => {
+    if (!obj || typeof obj !== "object") return false;
+    const rec = obj as Record<string, unknown>;
+    return Boolean(
+      rec.requires2FA ||
+      rec.requiresTwoFactor ||
+      rec.twoFactorRequired ||
+      rec.totpRequired ||
+      rec.mfaRequired ||
+      rec.twoFactorChallenge ||
+      rec.challengeId
+    );
+  };
+  return check(payload) || check((payload as Record<string, unknown>).data);
+}
 
 function cacheDir(): string {
   return process.env.LIVELOG_CACHE_DIR || path.join(process.cwd(), ".cache");
@@ -534,17 +570,17 @@ async function fetchJson(url: string, init: RequestInit): Promise<unknown> {
 function resolveSigningKey(auth: LiveLogAuthInput): string {
   if (auth.privateKeyEnv) {
     const pk = process.env[auth.privateKeyEnv];
-    if (!pk) throw new Error(`missing ${auth.privateKeyEnv} in .env.local`);
+    if (!pk) throw new NonRetryableLoginError(`missing ${auth.privateKeyEnv} in .env.local`);
     return pk;
   }
   if (auth.derive) {
     const username = process.env[auth.derive.usernameEnv];
     const password = process.env[auth.derive.passwordEnv];
-    if (!username) throw new Error(`missing ${auth.derive.usernameEnv} in .env.local`);
-    if (!password) throw new Error(`missing ${auth.derive.passwordEnv} in .env.local`);
+    if (!username) throw new NonRetryableLoginError(`missing ${auth.derive.usernameEnv} in .env.local`);
+    if (!password) throw new NonRetryableLoginError(`missing ${auth.derive.passwordEnv} in .env.local`);
     return deriveWalletKey(username, password, auth.derive);
   }
-  throw new Error("auth has neither privateKeyEnv nor derive");
+  throw new NonRetryableLoginError("auth has neither privateKeyEnv nor derive");
 }
 
 function buildLoginSignature(auth: LiveLogAuthInput, nonce: string, walletAddress: string, pk: string): string {
@@ -561,38 +597,95 @@ async function login(auth: LiveLogAuthInput): Promise<Session> {
   const pk = resolveSigningKey(auth);
   const walletAddress = auth.walletAddress ?? addressFromPrivateKey(pk);
   const headers = { ...baseHeaders(auth), "content-type": "application/json" };
-  const nonceJson = await fetchJson(auth.nonceUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ walletAddress }),
-  });
+  let nonceJson: unknown;
+  try {
+    nonceJson = await fetchJson(auth.nonceUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ walletAddress }),
+    });
+  } catch (e) {
+    const status = (e as Error & { status?: number }).status;
+    if (status === 401 || status === 403) {
+      throw new NonRetryableLoginError(`${(e as Error).message} — automated login paused`);
+    }
+    throw e;
+  }
   const nonce = resolvePath(nonceJson, auth.noncePath ?? "data.nonce");
   if (typeof nonce !== "string" && typeof nonce !== "number") throw new Error("login: no nonce in response");
-  const loginJson = await fetchJson(auth.loginUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      walletAddress,
-      signature: buildLoginSignature(auth, String(nonce), walletAddress, pk),
-      rememberMe: true,
-      ...auth.extraBody,
-    }),
-  });
+  let loginJson: unknown;
+  try {
+    loginJson = await fetchJson(auth.loginUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        walletAddress,
+        signature: buildLoginSignature(auth, String(nonce), walletAddress, pk),
+        rememberMe: true,
+        ...auth.extraBody,
+      }),
+    });
+  } catch (e) {
+    const status = (e as Error & { status?: number }).status;
+    if (status === 401 || status === 403) {
+      throw new NonRetryableLoginError(`${(e as Error).message} — automated login paused`);
+    }
+    throw e;
+  }
   const token = resolvePath(loginJson, auth.tokenPath ?? "data.token");
-  if (typeof token !== "string" || token === "") throw new Error("login: no token in response");
+  if (typeof token !== "string" || token === "") {
+    const reason = hasTwoFactorChallenge(loginJson)
+      ? "login: two-factor authentication required — automated login paused"
+      : "login: no token in response (account may require 2FA) — automated login paused";
+    throw new NonRetryableLoginError(reason);
+  }
   const fresh: Session = { token, exp: decodeJwtExp(token) };
   session = fresh;
   writePrivateJson(sessionPath(), { token });
   return fresh;
 }
 
+function cachedLoginError(message: string): Error {
+  const err = new Error(message);
+  (err as Error & { cached?: boolean }).cached = true;
+  return err;
+}
+
 async function ensureToken(auth: LiveLogAuthInput, nowS: number): Promise<Session> {
   loadSessionOnce();
   if (tokenUsable(session, nowS)) return session;
+
+  const authKey = authFingerprint(auth);
+  const nowMs = nowS * 1000;
+  if (loginBlocked && loginBlocked.authKey === authKey) {
+    throw cachedLoginError(loginBlocked.message);
+  }
+  if (loginBackoff && loginBackoff.authKey === authKey && nowMs < loginBackoff.retryAfterMs) {
+    throw cachedLoginError(loginBackoff.message);
+  }
+
   if (!loginInFlight) {
-    loginInFlight = login(auth).finally(() => {
-      loginInFlight = null;
-    });
+    loginInFlight = login(auth)
+      .then(fresh => {
+        loginBlocked = null;
+        loginBackoff = null;
+        return fresh;
+      })
+      .catch(e => {
+        const message = (e as Error).message;
+        if (e instanceof NonRetryableLoginError) {
+          loginBlocked = { authKey, message };
+          loginBackoff = null;
+        } else {
+          const attempts = loginBackoff && loginBackoff.authKey === authKey ? loginBackoff.attempts + 1 : 1;
+          const delayMs = Math.min(ERROR_TTL_MS * 2 ** (attempts - 1), LOGIN_ERROR_MAX_BACKOFF_MS);
+          loginBackoff = { authKey, message, retryAfterMs: nowMs + delayMs, attempts };
+        }
+        throw e;
+      })
+      .finally(() => {
+        loginInFlight = null;
+      });
   }
   return loginInFlight;
 }
@@ -629,6 +722,8 @@ const sourceCache = new Map<string, CacheEntry<LiveLogEvent[]>>();
 const statsCache = new Map<string, CacheEntry<LiveLogStat[]>>();
 const sourceFailureCache = new Map<string, CacheEntry<string>>();
 const statsFailureCache = new Map<string, CacheEntry<string>>();
+const ERROR_LOG_THROTTLE_MS = 60 * 60_000;
+const loggedFailures = new Map<string, { message: string; loggedAtMs: number }>();
 let failures: UsageFailure[] = [];
 let lastGood: LastGood | null = null;
 let lastGoodLoaded = false;
@@ -651,7 +746,12 @@ function loadLastGoodOnce(): void {
 function noteFailure(context: string, message: string, nowS: number): string {
   const full = `${context}: ${message}`;
   failures = recordFailure(failures, full, nowS);
-  console.error(`[livelog] ${full}`);
+  const nowMs = nowS * 1000;
+  const prev = loggedFailures.get(context);
+  if (!prev || prev.message !== message || nowMs - prev.loggedAtMs >= ERROR_LOG_THROTTLE_MS) {
+    loggedFailures.set(context, { message, loggedAtMs: nowMs });
+    console.error(`[livelog] ${full}`);
+  }
   return full;
 }
 
@@ -815,6 +915,7 @@ async function resolveSource(source: LiveLogSourceInput, cfg: LiveLogConfig, now
     const { events, enrichError } = await fetchSourceEvents(source, cfg, now);
     sourceCache.set(key, { at: now.getTime(), value: events });
     sourceFailureCache.delete(key);
+    loggedFailures.delete(source.id);
     // A failed enrichment still yields usable rows; surface it without
     // discarding them or marking the source stale.
     return { events, stale: false, ok: true, ...(enrichError ? { error: enrichError } : {}) };
@@ -851,6 +952,7 @@ async function resolveStats(group: LiveLogStatGroupInput, index: number, cfg: Li
     const stats = extractStats(group, json);
     statsCache.set(key, { at: now.getTime(), value: stats });
     statsFailureCache.delete(key);
+    loggedFailures.delete(context);
     return { stats, stale: false, ok: true };
   } catch (e) {
     const message = noteFailure(context, (e as Error).message, nowS);
@@ -889,10 +991,13 @@ export function resetLiveLogStateForTests(): void {
   session = null;
   sessionLoaded = false;
   loginInFlight = null;
+  loginBlocked = null;
+  loginBackoff = null;
   sourceCache.clear();
   statsCache.clear();
   sourceFailureCache.clear();
   statsFailureCache.clear();
+  loggedFailures.clear();
   enrichCache.clear();
   failures = [];
   lastGood = null;
@@ -928,8 +1033,10 @@ async function getLiveLogFresh(now: Date): Promise<LiveLogResult> {
   if (cfg.auth) {
     try {
       await ensureToken(cfg.auth, nowS);
+      loggedFailures.delete("login");
     } catch (e) {
-      const message = noteFailure("login", (e as Error).message, nowS);
+      const err = e as Error & { cached?: boolean };
+      const message = err.cached ? `login: ${err.message}` : noteFailure("login", err.message, nowS);
       // Serve the last-good snapshot (re-windowed) rather than a blank panel
       // when the API is unreachable but we have yesterday's data on disk.
       const staleEvents = cfg.sources.flatMap(s => {

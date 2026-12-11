@@ -81,8 +81,9 @@ export function describeGpuError(error: unknown): string {
 export function windowsProbeCommand(script: string): string {
   // Windows OpenSSH does not reliably deliver EOF to PowerShell's Console.In.
   // Compress the script into the command to stay within cmd.exe's 8191 limit.
-  const payload = gzipSync(Buffer.from(script, "utf8")).toString("base64");
-  const bootstrap = `$m=[IO.MemoryStream]::new([Convert]::FromBase64String('${payload}'));iex ([IO.StreamReader]::new([IO.Compression.GzipStream]::new($m,[IO.Compression.CompressionMode]::Decompress))).ReadToEnd()`;
+  const payload = gzipSync(Buffer.from(script, "utf8"), { level: 9 }).toString("base64");
+  // CompressionMode.Decompress === 0; numeric enum keeps the UTF-16LE base64 command well under cmd.exe's 8191-char limit.
+  const bootstrap = `$m=[IO.MemoryStream]::new([Convert]::FromBase64String('${payload}'));iex ([IO.StreamReader]::new([IO.Compression.GzipStream]::new($m,0))).ReadToEnd()`;
   return `powershell.exe -NoP -NonI -Enc ${Buffer.from(bootstrap, "utf16le").toString("base64")}`;
 }
 

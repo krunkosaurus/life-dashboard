@@ -1100,4 +1100,60 @@ describe("getLiveLog (integration, stubbed fetch)", () => {
     expect(result.error).toContain("TEST_LIVELOG_PK");
     expect(result.error).not.toContain(TEST_PK);
   });
+
+  it("pauses automated login after a 2FA / missing-token challenge without hammering the endpoint", async () => {
+    mockConfig(liveLogConfig({ stats: [] }));
+    let loginCalls = 0;
+    stubFetch({
+      "https://api.example.com/nonce": () => ({ body: { data: { nonce: "n-1" } } }),
+      "https://api.example.com/login": () => {
+        loginCalls++;
+        return { body: { status: "success", data: { requires2FA: true, challengeId: "ch-1" } } };
+      },
+    });
+
+    const first = await getLiveLog(NOW);
+    expect(first.ok).toBe(false);
+    if (!first.ok) expect(first.error).toContain("two-factor");
+    expect(loginCalls).toBe(1);
+
+    // Subsequent polls (even hours later) must not call nonce/login again.
+    const second = await getLiveLog(new Date(NOW.getTime() + 60_000));
+    const third = await getLiveLog(new Date(NOW.getTime() + 2 * 3600_000));
+    expect(second.ok).toBe(false);
+    expect(third.ok).toBe(false);
+    expect(loginCalls).toBe(1);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes("/nonce"))).toHaveLength(1);
+  });
+
+  it("backs off transient login errors and recovers once the backoff expires", async () => {
+    mockConfig(liveLogConfig({ stats: [] }));
+    let loginCalls = 0;
+    let shouldFail = true;
+    stubFetch({
+      "https://api.example.com/nonce": () => ({ body: { data: { nonce: "n-1" } } }),
+      "https://api.example.com/login": () => {
+        loginCalls++;
+        if (shouldFail) return { status: 503, body: { message: "temporarily unavailable" } };
+        return { body: { data: { token: jwt(NOW_S + 86400) } } };
+      },
+      "https://api.example.com/items": () => ({ body: { data: { items: [{ user: "ada", created: NOW_S - 10 }] } } }),
+      "https://api.example.com/buys": () => ({ body: { data: { items: [] } } }),
+    });
+
+    const first = await getLiveLog(NOW);
+    expect(first.ok).toBe(false);
+    expect(loginCalls).toBe(1);
+
+    // Within the 5-minute backoff window, no additional login call is made.
+    const duringBackoff = await getLiveLog(new Date(NOW.getTime() + 60_000));
+    expect(duringBackoff.ok).toBe(false);
+    expect(loginCalls).toBe(1);
+
+    // After the 5-minute backoff expires, it retries and succeeds.
+    shouldFail = false;
+    const recovered = await getLiveLog(new Date(NOW.getTime() + 5 * 60_000 + 1000));
+    expect(recovered.ok).toBe(true);
+    expect(loginCalls).toBe(2);
+  });
 });

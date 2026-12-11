@@ -151,6 +151,8 @@ let lastGood: Extract<UsageResult, { ok: true }> | null = null;
 // Recent fetch failures, surfaced in the payload so the UI can show a small
 // error history. In-memory only; resets on restart.
 let failureLog: UsageFailure[] = [];
+const ERROR_LOG_THROTTLE_MS = 60 * 60_000;
+let lastLoggedError: { error: string; at: number } | null = null;
 
 // Cached entry point for the API route: serves a recent snapshot when warm,
 // otherwise spawns codex once, logging failures and attaching the history.
@@ -166,9 +168,14 @@ export async function fetchCodexRateLimit(): Promise<UsageResult> {
   const request = readLatestCodexRateLimit().then((fresh) => {
     if (fresh.ok) {
       lastGood = fresh;
+      lastLoggedError = null;
     } else {
-      console.error(`[codex-usage] fetch failed: ${fresh.error}`);
-      failureLog = recordFailure(failureLog, fresh.error, Math.floor(Date.now() / 1000));
+      const errNow = Date.now();
+      if (!lastLoggedError || lastLoggedError.error !== fresh.error || errNow - lastLoggedError.at >= ERROR_LOG_THROTTLE_MS) {
+        lastLoggedError = { error: fresh.error, at: errNow };
+        console.error(`[codex-usage] fetch failed: ${fresh.error}`);
+      }
+      failureLog = recordFailure(failureLog, fresh.error, Math.floor(errNow / 1000));
     }
 
     const result: UsageResult = fresh.ok

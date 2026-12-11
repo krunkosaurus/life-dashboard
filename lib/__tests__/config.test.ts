@@ -353,3 +353,19 @@ describe("parseConfig checklists", () => {
     expect(parseConfig({ checklists: "nope" }, {}).checklists).toBeNull();
   });
 });
+
+describe("parseConfig liveLog", () => {
+  it("returns null when liveLog is marked disabled", () => {
+    const cfg = parseConfig(
+      {
+        liveLog: {
+          disabled: true,
+          title: "Sogni Live Log",
+          stats: [{ api: "https://api.example.com/s", items: [{ label: "A", path: "data.a" }] }],
+        },
+      },
+      {}
+    );
+    expect(cfg.liveLog).toBeNull();
+  });
+});

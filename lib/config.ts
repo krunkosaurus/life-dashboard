@@ -426,6 +426,7 @@ function parseLiveLogSources(input: unknown): LiveLogSourceInput[] {
 function parseLiveLog(input: unknown): LiveLogConfig | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const o = input as Record<string, unknown>;
+  if (o.disabled === true) return null;
   const stats = parseLiveLogStats(o.stats);
   const sources = parseLiveLogSources(o.sources);
   if (stats.length === 0 && sources.length === 0) return null;
